@@ -1,14 +1,24 @@
 import json
+import logging
+import os
 import requests
 import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from itertools import cycle
-from tkinter import Tk, filedialog, StringVar, OptionMenu, Toplevel
-from tkinter.ttk import Style, Label, Entry, Button, Progressbar
+try:
+    from tkinter import Tk, filedialog, StringVar, OptionMenu, Toplevel
+    from tkinter.ttk import Style, Label, Entry, Button, Progressbar
+    _tk_available = True
+except Exception:
+    # 允许在无 tkinter 环境下导入本模块（如服务器/CI）
+    Tk = filedialog = StringVar = OptionMenu = Toplevel = None
+    Style = Label = Entry = Button = Progressbar = None
+    _tk_available = False
 from concurrent.futures import ThreadPoolExecutor
-from threading import Thread
+from threading import Thread, Lock
+from requests.adapters import HTTPAdapter
 
 language_map = {
     'Arabic': 'AR',
@@ -41,37 +51,71 @@ endpoints = [
 ]
 
 endpoints_cycle = cycle(endpoints)
+_endpoints_cycle_lock = Lock()
+
+# 预编译正则，避免重复编译开销
+_TAG_PATTERN = re.compile(r'<[^>]+>')
+_PLACEHOLDER_PATTERN = re.compile(r'\{TAG(\d+)\}')
+
+# 复用 HTTP 连接，降低 TLS/握手开销
+_session = requests.Session()
+_http_adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+_session.mount('https://', _http_adapter)
+_session.mount('http://', _http_adapter)
+
+logging.basicConfig(level=logging.WARNING)
+
+_translation_cache = {}
+_cache_lock = Lock()
 
 def preserve_tags(text):
-    tags = re.findall(r'<[^>]+>', text)
-    for i, tag in enumerate(tags):
-        text = text.replace(tag, f"{{TAG{i}}}")
-    return text, tags
+    tags = []
+    parts = []
+    last = 0
+    for m in _TAG_PATTERN.finditer(text):
+        start, end = m.span()
+        if start > last:
+            parts.append(text[last:start])
+        parts.append(f"{{TAG{len(tags)}}}")
+        tags.append(m.group(0))
+        last = end
+    if last < len(text):
+        parts.append(text[last:])
+    return "".join(parts), tags
+
+def restore_tags(text_with_placeholders, tags):
+    def _replacer(m):
+        idx = int(m.group(1))
+        return tags[idx] if 0 <= idx < len(tags) else m.group(0)
+    return _PLACEHOLDER_PATTERN.sub(_replacer, text_with_placeholders)
 
     
 def translate_text(text, source_lang, target_lang, max_retries=5):
     headers = {'Content-Type': 'application/json'}
-    data = json.dumps({
+    payload = {
         'text': text,
         'source_lang': source_lang,
-        'target_lang': target_lang
-    })
-    retries = 0
-
-    while retries < max_retries:
-        url = next(endpoints_cycle)
+        'target_lang': target_lang,
+    }
+    for _ in range(max_retries):
+        with _endpoints_cycle_lock:
+            url = next(endpoints_cycle)
         try:
-            response = requests.post(url, headers=headers, data=data, timeout=10)
-            if response.status_code == 200:
-                return response.json()['data']
+            resp = _session.post(url, json=payload, headers=headers, timeout=(5, 20))
+            if resp.ok:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    logging.warning(f'JSON 解析失败: {url} -> {resp.text[:200]}')
+                    data = None
+                if isinstance(data, dict) and isinstance(data.get('data'), str):
+                    return data['data']
+                logging.warning(f'响应结构异常: {url} -> {str(data)[:200]}')
             else:
-                print(f"连接错误，状态码: {response.status_code} - {response.text}，正在重试...")
+                logging.warning(f'HTTP {resp.status_code}: {url} -> {resp.text[:200]}')
         except requests.exceptions.RequestException as e:
-            print(f"请求异常: {e}，正在重试...")
-        retries += 1
-        time.sleep(1)  
-
-    print(f"节点翻译失败，已达到最大重试次数: {max_retries}")
+            logging.warning(f'请求异常 {url}: {e}')
+        time.sleep(1)
     return None
 
 
@@ -82,41 +126,50 @@ def translate_xml_file(file_path, source_lang, target_lang):
     text_nodes = [node for node in root.iter() if node.text and not node.text.isspace()]
     total_nodes = len(text_nodes)
 
-    progress_window = Toplevel()
-    progress_window.title('翻译进度')
-    progress_var = StringVar(progress_window, '0%')
-    progress_label = Label(progress_window, textvariable=progress_var)
-    progress_label.pack()
-    progress_bar = Progressbar(progress_window, orient='horizontal', length=300, mode='determinate', maximum=total_nodes)
-    progress_bar.pack(pady=10)
-    progress_window.update()
+    if not _tk_available:
+        # 无 GUI 环境下跳过进度窗口
+        progress_window = None
+        progress_var = None
+        progress_bar = type('Dummy', (), {'__setitem__': lambda *a, **k: None})()
+    else:
+        progress_window = Toplevel()
+        progress_window.title('翻译进度')
+        progress_var = StringVar(progress_window, '0%')
+        progress_label = Label(progress_window, textvariable=progress_var)
+        progress_label.pack()
+        progress_bar = Progressbar(progress_window, orient='horizontal', length=300, mode='determinate', maximum=total_nodes)
+        progress_bar.pack(pady=10)
+        progress_window.update()
 
     def translate_node(node):
         if node.text:
             preserved_text, tags = preserve_tags(node.text)
-            translated_text = None
-            while translated_text is None:
-                try:
-                    translated_text = translate_text(preserved_text, source_lang, target_lang)
-                except Exception as e:
-                    print(f"翻译节点文本时出现异常: {e}，正在重试...")
-                    time.sleep(1)
-            for i, tag in enumerate(tags):
-                translated_text = translated_text.replace(f"{{TAG{i}}}", tag)
-            node.text = translated_text
+            with _cache_lock:
+                cached = _translation_cache.get(preserved_text)
+            if cached is not None:
+                translated_text = cached
+            else:
+                translated_text = translate_text(preserved_text, source_lang, target_lang)
+                if translated_text is not None:
+                    with _cache_lock:
+                        _translation_cache[preserved_text] = translated_text
+            if translated_text is not None:
+                node.text = restore_tags(translated_text, tags)
             progress_bar['value'] += 1
             progress_var.set(f'翻译进度: {progress_bar["value"]}/{total_nodes} ({(progress_bar["value"]/total_nodes)*100:.2f}%)')
-            progress_window.update_idletasks()
+            if _tk_available:
+                progress_window.update_idletasks()
 
-    with ThreadPoolExecutor(max_workers=16) as executor:
+    with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4) * 2)) as executor:
         futures = [executor.submit(translate_node, node) for node in text_nodes]
         for future in futures:
             future.result()
 
-    new_file_path = Path(file_path).stem + f"_{target_lang}.xml"
+    new_file_path = Path(file_path).with_name(f"{Path(file_path).stem}_{target_lang}.xml")
     tree.write(new_file_path, encoding='utf-8', xml_declaration=True)
 
-    progress_window.destroy()
+    if _tk_available:
+        progress_window.destroy()
     return new_file_path
 
 class TranslationGUI:
@@ -172,6 +225,7 @@ class TranslationGUI:
         except Exception as e:
             self.label_result.config(text=str(e))
 
-root = Tk()
-gui = TranslationGUI(root)
-root.mainloop()
+if __name__ == '__main__':
+    root = Tk()
+    gui = TranslationGUI(root)
+    root.mainloop()
