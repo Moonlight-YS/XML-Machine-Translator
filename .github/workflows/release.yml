@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  build-and-release:
+    name: Build binaries and publish Release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            python -m pip install -r requirements.txt
+          fi
+          python -m pip install pyinstaller
+
+      - name: Build with PyInstaller
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # 生成单文件可执行（无控制台 on Windows）
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            pyinstaller --onefile --noconsole --name xml-translator app.py
+          else
+            pyinstaller --onefile --name xml-translator app.py
+          fi
+
+      - name: Archive artifacts
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p dist_upload
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            mv dist/xml-translator.exe dist_upload/xml-translator-windows-x86_64.exe
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            mv dist/xml-translator dist_upload/xml-translator-macos-universal
+          else
+            mv dist/xml-translator dist_upload/xml-translator-linux-x86_64
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.os }}
+          path: dist_upload/*
+
+  publish:
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/**
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
