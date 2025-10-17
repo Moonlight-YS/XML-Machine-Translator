@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master, develop, '**' ]
+  pull_request:
+    branches: [ main, master, develop, '**' ]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Lint - basic syntax check
+        run: |
+          python -m py_compile app.py
+
+      - name: Import smoke test (no Tk)
+        env:
+          # 强制禁用 tkinter，模拟 CI 服务器环境
+          TK_SILENCE_DEPRECATION: "1"
+        run: |
+          python - <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("app", "app.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          print("Imported OK")
+          PY
+
+      - name: Run a minimal function sanity
+        run: |
+          python - <<'PY'
+          from app import preserve_tags, restore_tags
+          s = "<b>Hello</b> world"
+          masked, tags = preserve_tags(s)
+          assert masked != s and tags
+          restored = restore_tags(masked, tags)
+          assert restored == s
+          print("Helpers OK")
+          PY
