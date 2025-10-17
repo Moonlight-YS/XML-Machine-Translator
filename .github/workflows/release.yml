@@ -44,9 +44,9 @@ jobs:
           set -euxo pipefail
           # 生成单文件可执行（无控制台 on Windows）
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            pyinstaller --onefile --noconsole --name xml-translator app.py
+            pyinstaller --onefile --noconsole --exclude-module tkinter --exclude-module tkinter.ttk --name xml-translator app.py
           else
-            pyinstaller --onefile --name xml-translator app.py
+            pyinstaller --onefile --exclude-module tkinter --exclude-module tkinter.ttk --name xml-translator app.py
           fi
 
       - name: Archive artifacts
