@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from itertools import cycle
 from threading import Lock
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -32,10 +32,10 @@ class DeepLTranslator(Translator):
 
     def __init__(
         self,
-        endpoints: Iterable[str] | None = None,
+        endpoints: Optional[Iterable[str]] = None,
         *,
         timeout: tuple[float, float] = (5.0, 20.0),
-        session: requests.Session | None = None,
+        session: Optional[requests.Session] = None,
     ) -> None:
         self._endpoints = tuple(endpoints or self.DEFAULT_ENDPOINTS)
         if not self._endpoints:

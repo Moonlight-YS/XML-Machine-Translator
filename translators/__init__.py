@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Optional
 
 from .base import TranslationError, Translator
 from .deepl import DeepLTranslator
@@ -18,7 +18,7 @@ __all__ = [
 ]
 
 
-def get_translator(provider_name: str | None = None, **config: Any) -> Translator:
+def get_translator(provider_name: Optional[str] = None, **config: Any) -> Translator:
     """Instantiate a translator backend by *provider_name*."""
 
     provider = provider_name or os.getenv("TRANSLATION_PROVIDER", "deepl")

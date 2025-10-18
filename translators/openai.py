@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import Any, Optional
 
 import requests
 
@@ -15,9 +15,9 @@ class OpenAITranslator(Translator):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: Optional[str] = None,
         model: str = "gpt-4o-mini",
-        api_base: str | None = None,
+        api_base: Optional[str] = None,
         temperature: float = 0.0,
     ) -> None:
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")

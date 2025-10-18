@@ -4,6 +4,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Optional
 try:
     from tkinter import Tk, filedialog, StringVar, OptionMenu, Toplevel
     from tkinter.ttk import Style, Label, Entry, Button, Progressbar
@@ -81,7 +82,7 @@ def translate_with_cache(
     if cached is not None:
         return cached
 
-    last_error: TranslationError | None = None
+    last_error: Optional[TranslationError] = None
     for attempt in range(1, max_retries + 1):
         try:
             result = translator.translate(text, source_lang, target_lang)
@@ -107,7 +108,7 @@ def translate_with_cache(
 
 
 def translate_xml_file(
-    file_path, source_lang, target_lang, translator: Translator | None = None
+    file_path, source_lang, target_lang, translator: Optional[Translator] = None
 ):
     translator = translator or DEFAULT_TRANSLATOR
     tree = ET.parse(file_path)
