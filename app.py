@@ -1,12 +1,10 @@
-import json
 import logging
 import os
-import requests
 import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from itertools import cycle
+from typing import Optional
 try:
     from tkinter import Tk, filedialog, StringVar, OptionMenu, Toplevel
     from tkinter.ttk import Style, Label, Entry, Button, Progressbar
@@ -18,7 +16,7 @@ except Exception:
     _tk_available = False
 from concurrent.futures import ThreadPoolExecutor
 from threading import Thread, Lock
-from requests.adapters import HTTPAdapter
+from translators import TranslationError, Translator, get_translator
 
 language_map = {
     'Arabic': 'AR',
@@ -34,39 +32,15 @@ language_map = {
     'Chinese (simplified)': 'ZH'
 }
 
-endpoints = [
-    'https://api.deeplx.org/translate',
-    'https://deeplxpro.vercel.app/translate',
-    'https://deeplx.llleman.com/translate',
-    'https://deeplx.papercar.top/translate',
-    'https://dlx.bitjss.com/translate',
-    'https://deeplx.ychinfo.com/translate',
-    'https://free-deepl.speedcow.top/translate',
-    'https://deepx.dumpit.top/translate',
-    'https://deepl.wuyongx.uk/translate',
-    'https://deeplx.he-sb.top/translate',
-    'https://deepl.aimoyu.tech/translate',
-    'https://deepl.tr1ck.cn/translate',
-    'https://translate.dftianyi.com/translate',
-]
-
-endpoints_cycle = cycle(endpoints)
-_endpoints_cycle_lock = Lock()
-
-# 预编译正则，避免重复编译开销
 _TAG_PATTERN = re.compile(r'<[^>]+>')
 _PLACEHOLDER_PATTERN = re.compile(r'\{TAG(\d+)\}')
-
-# 复用 HTTP 连接，降低 TLS/握手开销
-_session = requests.Session()
-_http_adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-_session.mount('https://', _http_adapter)
-_session.mount('http://', _http_adapter)
 
 logging.basicConfig(level=logging.WARNING)
 
 _translation_cache = {}
 _cache_lock = Lock()
+
+DEFAULT_TRANSLATOR = get_translator()
 
 def preserve_tags(text):
     tags = []
@@ -89,37 +63,54 @@ def restore_tags(text_with_placeholders, tags):
         return tags[idx] if 0 <= idx < len(tags) else m.group(0)
     return _PLACEHOLDER_PATTERN.sub(_replacer, text_with_placeholders)
 
-    
-def translate_text(text, source_lang, target_lang, max_retries=5):
-    headers = {'Content-Type': 'application/json'}
-    payload = {
-        'text': text,
-        'source_lang': source_lang,
-        'target_lang': target_lang,
-    }
-    for _ in range(max_retries):
-        with _endpoints_cycle_lock:
-            url = next(endpoints_cycle)
+def _cache_key(translator: Translator, text: str, source_lang: str, target_lang: str):
+    return (translator.__class__.__name__, source_lang, target_lang, text)
+
+
+def translate_with_cache(
+    translator: Translator,
+    text: str,
+    source_lang: str,
+    target_lang: str,
+    *,
+    max_retries: int = 5,
+    retry_delay: float = 1.0,
+):
+    key = _cache_key(translator, text, source_lang, target_lang)
+    with _cache_lock:
+        cached = _translation_cache.get(key)
+    if cached is not None:
+        return cached
+
+    last_error: Optional[TranslationError] = None
+    for attempt in range(1, max_retries + 1):
         try:
-            resp = _session.post(url, json=payload, headers=headers, timeout=(5, 20))
-            if resp.ok:
-                try:
-                    data = resp.json()
-                except ValueError:
-                    logging.warning(f'JSON 解析失败: {url} -> {resp.text[:200]}')
-                    data = None
-                if isinstance(data, dict) and isinstance(data.get('data'), str):
-                    return data['data']
-                logging.warning(f'响应结构异常: {url} -> {str(data)[:200]}')
-            else:
-                logging.warning(f'HTTP {resp.status_code}: {url} -> {resp.text[:200]}')
-        except requests.exceptions.RequestException as e:
-            logging.warning(f'请求异常 {url}: {e}')
-        time.sleep(1)
+            result = translator.translate(text, source_lang, target_lang)
+        except TranslationError as exc:
+            last_error = exc
+            logging.warning(
+                "翻译失败 (尝试 %s/%s): %s", attempt, max_retries, exc
+            )
+        except Exception as exc:  # pragma: no cover - defensive programming
+            last_error = TranslationError(str(exc))
+            logging.warning(
+                "翻译发生未知异常 (尝试 %s/%s): %s", attempt, max_retries, exc
+            )
+        else:
+            with _cache_lock:
+                _translation_cache[key] = result
+            return result
+        time.sleep(retry_delay)
+
+    if last_error is not None:
+        logging.error("翻译失败，已超过最大重试次数: %s", last_error)
     return None
 
 
-def translate_xml_file(file_path, source_lang, target_lang):
+def translate_xml_file(
+    file_path, source_lang, target_lang, translator: Optional[Translator] = None
+):
+    translator = translator or DEFAULT_TRANSLATOR
     tree = ET.parse(file_path)
     root = tree.getroot()
 
@@ -129,8 +120,21 @@ def translate_xml_file(file_path, source_lang, target_lang):
     if not _tk_available:
         # 无 GUI 环境下跳过进度窗口
         progress_window = None
-        progress_var = None
-        progress_bar = type('Dummy', (), {'__setitem__': lambda *a, **k: None})()
+        class _DummyProgress:
+            def __init__(self):
+                self.value = 0
+
+            def __setitem__(self, key, value):
+                if key == 'value':
+                    self.value = value
+
+            def __getitem__(self, key):
+                if key == 'value':
+                    return self.value
+                raise KeyError(key)
+
+        progress_var = type('DummyVar', (), {'set': lambda *a, **k: None})()
+        progress_bar = _DummyProgress()
     else:
         progress_window = Toplevel()
         progress_window.title('翻译进度')
@@ -144,15 +148,9 @@ def translate_xml_file(file_path, source_lang, target_lang):
     def translate_node(node):
         if node.text:
             preserved_text, tags = preserve_tags(node.text)
-            with _cache_lock:
-                cached = _translation_cache.get(preserved_text)
-            if cached is not None:
-                translated_text = cached
-            else:
-                translated_text = translate_text(preserved_text, source_lang, target_lang)
-                if translated_text is not None:
-                    with _cache_lock:
-                        _translation_cache[preserved_text] = translated_text
+            translated_text = translate_with_cache(
+                translator, preserved_text, source_lang, target_lang
+            )
             if translated_text is not None:
                 node.text = restore_tags(translated_text, tags)
             progress_bar['value'] += 1
