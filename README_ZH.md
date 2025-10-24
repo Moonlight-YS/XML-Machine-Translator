@@ -15,7 +15,7 @@
 ## 如何使用
 ***一.自行编译***
 1. 克隆仓库到本地。
-2. 使用```pip installer -r requirements.txt```安装所需的依赖。
+2. 使用```pip install -r requirements.txt```安装所需的依赖。
 3. 运行`app.py`文件。
 4. 在GUI中选择您的XML文件和翻译语言。
 5. 点击翻译按钮开始翻译。
@@ -41,3 +41,4 @@
 ## 许可证
 
 MIT
+
