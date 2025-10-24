@@ -16,7 +16,7 @@ The initial intent of this project was to localize the files for "Baldur's Gate 
 
 ***Method 1: Compile Yourself***
 1. Clone the repository to your local machine.
-2. Install the required dependencies using `pip installer -r requirements.txt`.
+2. Install the required dependencies using `pip install -r requirements.txt`.
 3. Run the `app.py` file.
 4. In the GUI, select your XML file and translation language.
 5. Click the translate button to start translating.
@@ -45,3 +45,4 @@ Special thanks to OwO-Network/DeepLX for their support.
 ## License
 
 MIT
+
