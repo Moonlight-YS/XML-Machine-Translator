@@ -1,10 +1,12 @@
+import argparse
 import logging
 import os
 import re
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 try:
     from tkinter import Tk, filedialog, StringVar, OptionMenu, Toplevel
     from tkinter.ttk import Style, Label, Entry, Button, Progressbar
@@ -41,6 +43,27 @@ _translation_cache = {}
 _cache_lock = Lock()
 
 DEFAULT_TRANSLATOR = get_translator()
+
+_language_aliases = {
+    **{name.lower(): code for name, code in language_map.items()},
+    **{code.lower(): code for code in language_map.values()},
+}
+
+
+def _coerce_language(value: str) -> str:
+    try:
+        return _language_aliases[value.lower()]
+    except KeyError as exc:  # pragma: no cover - defensive programming
+        raise ValueError(
+            f"不支持的语言 '{value}'，可选值: {', '.join(sorted(set(language_map) | set(language_map.values())))}"
+        ) from exc
+
+
+def _language_argument(value: str) -> str:
+    try:
+        return _coerce_language(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
 
 def preserve_tags(text):
     tags = []
@@ -223,7 +246,58 @@ class TranslationGUI:
         except Exception as e:
             self.label_result.config(text=str(e))
 
-if __name__ == '__main__':
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description='XML 文件翻译器')
+    parser.add_argument(
+        '--file',
+        dest='file_path',
+        help='需要翻译的 XML 文件路径',
+    )
+    parser.add_argument(
+        '--source-lang',
+        type=_language_argument,
+        help='源语言（可使用语言名称或代码）',
+    )
+    parser.add_argument(
+        '--target-lang',
+        type=_language_argument,
+        help='目标语言（可使用语言名称或代码）',
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.file_path:
+        if not args.target_lang:
+            parser.error('使用命令行模式时必须通过 --target-lang 指定目标语言')
+        if not args.source_lang:
+            parser.error('使用命令行模式时必须通过 --source-lang 指定源语言')
+        try:
+            result = translate_xml_file(args.file_path, args.source_lang, args.target_lang)
+        except FileNotFoundError:
+            parser.error(f"未找到文件: {args.file_path}")
+        except ET.ParseError as exc:
+            parser.error(f"解析 XML 失败: {exc}")
+        except Exception as exc:  # pragma: no cover - defensive programming
+            logging.exception('翻译过程中发生异常')
+            print(f"翻译过程中发生异常: {exc}", file=sys.stderr)
+            return 1
+        else:
+            print(f'翻译完成，结果已保存为: {result}')
+            return 0
+
+    if not _tk_available:
+        print('当前环境不支持 Tkinter GUI，请使用命令行参数 --file、--source-lang 与 --target-lang 运行。')
+        return 1
+
     root = Tk()
     gui = TranslationGUI(root)
     root.mainloop()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
